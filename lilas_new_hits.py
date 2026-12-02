@@ -176,32 +176,16 @@ PAGE = r"""<!DOCTYPE html>
     <span id="jump"></span>
     <button class="link" id="redeliver">Ask for a new delivery</button>
     <button class="link" id="forget">Bring back artists I have already seen</button>
-    <button class="link" id="changekey">Change Last.fm key</button>
     <button class="link" id="logout">Disconnect Spotify</button>
     <span class="who" id="who"></span>
   </div>
 
   <div class="setup" id="step-spotify" hidden>
     <h2>Connect Spotify to open the shop</h2>
-    <p>The shop reads your top artists, top songs, and recent plays to decide what to stock, and can save a private playlist. Nothing leaves this computer except requests to Spotify and Last.fm.</p>
+    <p>The shop reads your top artists, top songs, and recent plays to decide what to stock, and can save a private playlist. Nothing leaves this computer except requests to Spotify and Deezer.</p>
     <button class="btn" id="login">Connect Spotify</button>
   </div>
 
-  <div class="setup" id="step-lastfm" hidden>
-    <h2>Add a Last.fm key</h2>
-    <p>Spotify no longer shares its own recommendations, so similar artists come from Last.fm. The key is free.</p>
-    <ol>
-      <li>Open <a href="https://www.last.fm/api/account/create" target="_blank" rel="noopener">last.fm/api/account/create</a> and sign in or make an account.</li>
-      <li>Type any application name and submit.</li>
-      <li>Copy the API key (not the shared secret) and paste it here.</li>
-    </ol>
-    <div class="row">
-      <label>Last.fm API key
-        <input type="text" id="lfkey" autocomplete="off" spellcheck="false">
-      </label>
-      <button class="btn" id="savekey">Save key</button>
-    </div>
-  </div>
 </main>
 
 <dialog id="cratedlg" aria-labelledby="cr-title">
@@ -341,18 +325,25 @@ async function refresh() {
 
 async function spotify(path, opts = {}, attempt = 0) {
   if (Date.now() > Number(store.get('sp_expires') || 0)) await refresh();
-  const r = await fetch('https://api.spotify.com/v1' + path, {
+  let r;
+  try {
+    r = await fetch('https://api.spotify.com/v1' + path, {
     method: opts.method || 'GET',
     headers: {
       Authorization: 'Bearer ' + store.get('sp_access'),
       ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
     },
     body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
+    });
+  } catch {
+    noteProblem('spotify', 'offline', 'could not be reached');
+    throw new Error('Could not reach Spotify. Check your internet connection.');
+  }
   if (r.status === 401 && attempt === 0) { await refresh(); return spotify(path, opts, 1); }
   if (r.status === 429) {
     const wait = Number(r.headers.get('Retry-After')) || 3;
     if (wait > 30 || attempt >= 3) {
+      noteProblem('spotify', 429, 'too many requests');
       const e = new Error('Spotify is limiting requests right now. Try again in ' + Math.ceil(Math.max(wait, 60) / 60) + ' minutes.');
       e.limited = true;
       throw e;
@@ -365,6 +356,7 @@ async function spotify(path, opts = {}, attempt = 0) {
   try { j = text ? JSON.parse(text) : null; } catch {}
   if (!r.ok) {
     let msg = (j && j.error && j.error.message) || ('Spotify returned error ' + r.status + '.');
+    noteProblem('spotify', r.status, (j && j.error && j.error.message) || 'error ' + r.status);
     if (r.status === 403) msg += ' If this keeps happening, open your app in the Spotify developer dashboard and add your own Spotify email under User Management.';
     const e = new Error(msg);
     e.status = r.status;
@@ -373,30 +365,92 @@ async function spotify(path, opts = {}, attempt = 0) {
   return j;
 }
 
-/* ---------- Last.fm ---------- */
+/* ---------- What went wrong (shown when crates come back empty) ---------- */
 
-let lastfmViaLocal = false;
-
-async function lastfm(params) {
-  const qs = new URLSearchParams({ ...params, api_key: store.get('lastfm_key') || '', format: 'json' }).toString();
-  let r;
-  if (!lastfmViaLocal) {
-    try { r = await fetch('https://ws.audioscrobbler.com/2.0/?' + qs); }
-    catch { lastfmViaLocal = true; }
+let diag = null;
+function noteProblem(source, code, message) {
+  if (!diag) return;
+  const key = source + ' ' + code;
+  const d = diag.problems[key] || (diag.problems[key] = { source, code, message, count: 0 });
+  d.count++;
+}
+function explainEmpty() {
+  const list = Object.values(diag.problems).sort((a, b) => b.count - a.count);
+  if (list.length) {
+    const top = list[0];
+    const what = top.source === 'deezer' ? 'Deezer' : 'Spotify';
+    let advice = 'Try again in a few minutes.';
+    if (top.source === 'spotify' && top.code === 403) advice = 'Open your app in the Spotify developer dashboard and check that your own Spotify email is listed under User Management.';
+    return what + ' kept answering "' + top.message + '" (' + top.count + (top.count === 1 ? ' time' : ' times') + '). ' + advice;
   }
-  if (lastfmViaLocal) {
-    try { r = await fetch('/lastfm?' + qs); }
-    catch { throw new Error('Could not reach Last.fm. Check your internet connection.'); }
+  if (!diag.seeds) return 'Spotify did not return any listening history to base a delivery on.';
+  if (!diag.candidates) return 'Deezer found no artists you have not already played or been shown. Select "Bring back artists I have already seen", then ask for a new delivery.';
+  return 'Spotify search did not find songs for the ' + diag.candidates + ' artists Deezer suggested. Try again in a few minutes.';
+}
+function logToTerminal(lines) {
+  try { fetch('/log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lines }) }).catch(() => {}); } catch {}
+}
+
+/* ---------- Deezer (free, no key): related artists, genre playlists, top songs ---------- */
+
+const sleep = ms => new Promise(res => setTimeout(res, ms));
+const DEEZER_TEMPORARY = [4, 700];  // 4 = too many requests, 700 = service busy
+let deezerViaLocal = false;
+
+async function deezer(path, attempt = 0) {
+  let r;
+  if (!deezerViaLocal) {
+    try { r = await fetch('https://api.deezer.com' + path); }
+    catch { deezerViaLocal = true; }
+  }
+  if (deezerViaLocal) {
+    try { r = await fetch('/deezer?path=' + encodeURIComponent(path)); }
+    catch { noteProblem('deezer', 'offline', 'could not be reached'); throw new Error('Could not reach Deezer. Check your internet connection.'); }
   }
   const j = await r.json().catch(() => null);
-  if (!j) throw new Error('Last.fm sent back something unreadable. Try again.');
-  if (j.error === -1) throw new Error(j.message || 'Could not reach Last.fm.');
+  if (!j) { noteProblem('deezer', r.status, 'something unreadable (error ' + r.status + ')'); throw new Error('Deezer sent back something unreadable. Try again.'); }
   if (j.error) {
-    const e = new Error(j.message || 'Last.fm error ' + j.error);
-    e.code = j.error;
+    const code = j.error.code, msg = j.error.message || 'error ' + code;
+    // Too many requests or a busy moment: wait and try again (1.5, 4, then 8 seconds) before giving up.
+    if (DEEZER_TEMPORARY.includes(code) && attempt < 3 && !(diag && diag.deezerDown)) {
+      await sleep([1500, 4000, 8000][attempt]);
+      return deezer(path, attempt + 1);
+    }
+    if (DEEZER_TEMPORARY.includes(code) && diag) diag.deezerDown = true;
+    if (code !== 800) noteProblem('deezer', code, msg);  // 800 just means "nothing found"
+    const e = new Error(msg);
+    e.code = code;
     throw e;
   }
   return j;
+}
+
+// Finds the Deezer artist with this name (exact match, ignoring case and accents).
+async function deezerArtist(name) {
+  const j = await deezer('/search/artist?q=' + encodeURIComponent(name) + '&limit=10');
+  const list = arr(j.data).filter(a => a && a.id);
+  return list.find(a => norm(a.name) === norm(name)) || null;
+}
+
+// Artists Deezer lists as related to this one, closest first.
+async function deezerRelated(name) {
+  const a = await deezerArtist(name);
+  if (!a) return [];
+  const j = await deezer('/artist/' + a.id + '/related?limit=50');
+  const list = arr(j.data).filter(x => x && x.id);
+  return list.map((x, i) => ({ name: x.name, id: x.id, match: 1 - i / Math.max(1, list.length) }));
+}
+
+// Artists from a couple of Deezer's playlists for a genre search like "french house".
+async function deezerGenreArtists(query) {
+  const j = await deezer('/search/playlist?q=' + encodeURIComponent(query) + '&limit=6');
+  const lists = shuffle(arr(j.data).filter(pl => pl && pl.id)).slice(0, 2);
+  const out = [];
+  for (const pl of lists) {
+    const t = await deezer('/playlist/' + pl.id + '/tracks?limit=100');
+    arr(t.data).forEach(tr => { if (tr && tr.artist && tr.artist.name) out.push({ name: tr.artist.name, id: tr.artist.id }); });
+  }
+  return out;
 }
 
 /* ---------- Stocking the shop ---------- */
@@ -415,18 +469,21 @@ function toRecord(t, seed, filed) {
   };
 }
 
-async function findRecord(name, knownTracks, taken) {
+async function findRecord(cand, knownTracks, taken) {
+  const name = cand.name;
   let favourites = [];
   try {
-    const j = await lastfm({ method: 'artist.gettoptracks', artist: name, limit: 10, autocorrect: 1 });
-    favourites = arr(j.toptracks && j.toptracks.track).map(t => norm(t.name));
+    if (cand.id) {
+      const j = await deezer('/artist/' + cand.id + '/top?limit=10');
+      favourites = arr(j.data).map(t => norm(t.title)).filter(Boolean);
+    }
   } catch {}
   const res = await spotify('/search?type=track&limit=10&q=' + encodeURIComponent('artist:' + clean(name)));
   const items = arr(res && res.tracks && res.tracks.items).filter(t => t && t.uri && !knownTracks.has(t.id)
     && !taken.has(t.uri) && t.artists.some(a => norm(a.name) === norm(name)));
   if (!items.length) return null;
   for (const f of favourites) {
-    const hit = items.find(t => norm(t.name) === f);
+    const hit = items.find(t => { const n = norm(t.name); return n === f || n.startsWith(f) || f.startsWith(n); });
     if (hit) return hit;
   }
   return items[0];
@@ -435,17 +492,15 @@ async function findRecord(name, knownTracks, taken) {
 const GENRES = [
   { key: 'daftpunk', label: 'Daft Punk', title: 'Sounds like ', tags: ['french house', 'filter house'], like: ['Daft Punk'] },
   { key: 'oldies', label: 'Oldies', tags: ['oldies', '60s', '50s'] },
-  { key: 'baladas', label: 'Baladas', tags: ['balada', 'bolero', 'balada romantica'], like: ['José José'] },
-  { key: 'latinafro', label: 'Latin/Afro House', tags: ['afro house', 'afrohouse', 'latin house', 'tribal house'] },
+  { key: 'baladas', label: 'Baladas', tags: ['baladas', 'boleros', 'baladas romanticas'], like: ['José José'] },
+  { key: 'latinafro', label: 'Latin/Afro House', tags: ['afro house', 'latin house'] },
 ];
 const TOTAL_CRATES = CRATES + GENRES.length;
 
 async function genreCandidates(g) {
   const soft = e => { if (!e.code) throw e; return []; };
-  const tagged = Promise.all((g.tags || []).map(tag => lastfm({ method: 'tag.gettopartists', tag, limit: 50, page: 1 + Math.floor(Math.random() * 2) })
-    .then(j => arr(j.topartists && j.topartists.artist).map(a => a.name)).catch(soft)));
-  const similar = Promise.all((g.like || []).map(name => lastfm({ method: 'artist.getsimilar', artist: name, limit: 60, autocorrect: 1 })
-    .then(j => arr(j.similarartists && j.similarartists.artist).map(a => a.name)).catch(soft)));
+  const tagged = Promise.all((g.tags || []).map(tag => deezerGenreArtists(tag).catch(soft)));
+  const similar = Promise.all((g.like || []).map(name => deezerRelated(name).catch(soft)));
   // Alternate between "sounds like" artists and genre-tag artists so neither crowds out the other.
   const a = shuffle((await similar).flat()), b = shuffle((await tagged).flat()), out = [];
   for (let i = 0; i < Math.max(a.length, b.length); i++) { if (a[i]) out.push(a[i]); if (b[i]) out.push(b[i]); }
@@ -458,7 +513,7 @@ async function fillCrate(cands, ctx2) {
   const records = [];
   for (let i = 0; i < cands.length && records.length < PER_CRATE; i += 3) {
     const found = await Promise.all(cands.slice(i, i + 3).map(async c => {
-      try { return { c, t: await findRecord(c.name, knownTracks, taken) }; }
+      try { return { c, t: await findRecord(c, knownTracks, taken) }; }
       catch (e) { if (e.auth || e.limited) throw e; return { c, t: null }; }
     }));
     for (const f of found) {
@@ -477,7 +532,8 @@ async function deliver() {
   busy = true;
   $('redeliver').disabled = true;
   if ($('cratedlg').open) $('cratedlg').close();
-  stock = { v: 5, date: today(), crates: [], genres: [] };
+  stock = { v: 6, date: today(), crates: [], genres: [] };
+  diag = { problems: {}, seeds: 0, candidates: 0 };
   renderJump();
   try {
     setStatus('status', 'Checking what you have been playing', 'pulse');
@@ -512,60 +568,63 @@ async function deliver() {
     add(shuffle(names(aLong).slice(0, 20)), 2);
     add(shuffle([...names(aShort), ...names(aMid), ...names(aLong), ...recentArtists]), CRATES + 4 - seeds.length);
 
+    diag.seeds = seeds.length;
     const seen = new Set(store.json('seen_artists', []));
     const stocked = new Set();
     const taken = new Set();
-    let keyRejected = false;
     const save = () => { store.set('stock', JSON.stringify(stock)); store.set('seen_artists', JSON.stringify([...seen].slice(-1200))); renderJump(); };
     const progress = () => setStatus('status', 'Unpacking today\'s delivery: crate ' + Math.min(TOTAL_CRATES, stock.crates.length + stock.genres.length + 1) + ' of ' + TOTAL_CRATES, 'pulse');
 
     for (const seed of seeds) {
       if (stock.crates.length >= CRATES) break;
       progress();
-      let j;
-      try { j = await lastfm({ method: 'artist.getsimilar', artist: seed, limit: 60, autocorrect: 1 }); }
-      catch (e) { if (!e.code) throw e; if (e.code === 10 || e.code === 26) keyRejected = true; continue; }
-      let cands = arr(j.similarartists && j.similarartists.artist)
-        .map(a => ({ name: a.name, key: norm(a.name), match: Number(a.match) || 0 }))
+      let related;
+      try { related = await deezerRelated(seed); }
+      catch (e) { if (!e.code) throw e; continue; }
+      let cands = related
+        .map(a => ({ ...a, key: norm(a.name) }))
         .filter(c => c.key && !known.has(c.key) && !stocked.has(c.key));
       const unseen = cands.filter(c => !seen.has(c.key));
       if (unseen.length >= PER_CRATE) cands = unseen;
       cands = cands.map(c => ({ ...c, rank: c.match * (0.7 + Math.random() * 0.6) })).sort((a, b) => b.rank - a.rank).slice(0, PER_CRATE * 3);
+      diag.candidates += cands.length;
       const records = await fillCrate(cands, { knownTracks, taken, stocked, seen, seed, filed: 'if you play ' + seed });
       if (records.length) { stock.crates.push({ seed, records }); save(); }
     }
 
-    if (keyRejected && !stock.crates.length) {
-      store.del('lastfm_key');
-      goOutside();
-      setStatus('status', 'Last.fm did not accept that key. Paste it again.', 'error');
-      return;
-    }
-
-    // Genre crates: artists Last.fm listeners tag with each genre, minus anyone you already play.
+    // Genre crates: artists from Deezer playlists for each genre, minus anyone you already play.
     for (const g of GENRES) {
       progress();
       const skip = new Set(GENRES.flatMap(x => x.like || []).map(norm));
       const uniq = new Map();
-      (await genreCandidates(g)).forEach(n => { const key = norm(n); if (key && !uniq.has(key) && !known.has(key) && !stocked.has(key) && !skip.has(key)) uniq.set(key, { name: n, key }); });
+      (await genreCandidates(g)).forEach(a => { const key = norm(a.name); if (key && !uniq.has(key) && !known.has(key) && !stocked.has(key) && !skip.has(key)) uniq.set(key, { name: a.name, id: a.id, key }); });
       let cands = [...uniq.values()];
       const unseen = cands.filter(c => !seen.has(c.key));
       if (unseen.length >= PER_CRATE) cands = unseen;
       cands = cands.slice(0, PER_CRATE * 3);
+      diag.candidates += cands.length;
       const records = await fillCrate(cands, { knownTracks, taken, stocked, seen, seed: g.label, filed: g.title ? 'sounds like ' + g.label : 'the ' + g.label + ' crate' });
       if (records.length) { stock.genres.push({ seed: g.label, genre: g.key, title: g.title, records }); save(); }
     }
 
-    if (!stock.crates.length && !stock.genres.length) {
-      setStatus('status', 'Nothing new turned up. Select "Bring back artists I have already seen" and ask for a new delivery.', 'error');
+    const arrived = stock.crates.length + stock.genres.length;
+    if (!arrived) {
+      const why = explainEmpty();
+      setStatus('status', 'No crates arrived. ' + why, 'error');
+      logToTerminal(['Delivery came back empty. ' + why, ...Object.values(diag.problems).map(d => '  ' + (d.source === 'deezer' ? 'Deezer' : 'Spotify') + ' error ' + d.code + ': ' + d.message + ' (x' + d.count + ')')]);
       return;
     }
     describeStock();
+    if (arrived < TOTAL_CRATES && Object.keys(diag.problems).length) {
+      setStatus('status', $('status').textContent + ' ' + (TOTAL_CRATES - arrived) + ' crates came back empty. ' + explainEmpty(), 'error');
+    }
   } catch (e) {
+    logToTerminal(['Delivery stopped: ' + (e.message || e)]);
     if (e.auth) setStatus('status', e.message, 'error');
     else setStatus('status', (e.message || 'Something went wrong.') + (stock.crates.length + stock.genres.length ? ' The crates that arrived are on the floor.' : ' Walk to the delivery boxes to try again.'), 'error');
   } finally {
     busy = false;
+    diag = null;
     $('redeliver').disabled = false;
   }
 }
@@ -872,14 +931,14 @@ const game = { scene: 'street', p: { x: 200, dir: 1, moving: false, step: 0 }, k
 window.__game = game;
 
 function stopWalking() { game.keys.clear(); game.target = null; game.pending = null; }
-const ready = () => !!store.get('sp_refresh') && !!store.get('lastfm_key');
-const freshStock = () => !!(stock && stock.v === 5 && stock.date === today() && allCrates().length);
+const ready = () => !!store.get('sp_refresh');
+const freshStock = () => !!(stock && stock.v === 6 && stock.date === today() && allCrates().length);
 const camFor = x => game.scene === 'shop' ? Math.min(SHOP_W - W, Math.max(0, x - W / 2)) : 0;
 
 function interactables() {
   if (game.scene === 'street') {
     return [{ ...DOOR, go: tryEnter, label: () => ready() ? 'Go inside'
-      : store.get('sp_refresh') ? 'Closed. Add a Last.fm key below to open it' : 'Closed. Connect Spotify below to open it' }];
+      : 'Closed. Connect Spotify below to open it' }];
   }
   const list = [
     { ...EXIT, go: () => switchScene('street', { x: DOOR.x + DOOR.w / 2, dir: 1 }), label: () => 'Step outside' },
@@ -923,7 +982,7 @@ function arriveInShop() {
 
 function tryEnter() {
   if (!ready()) {
-    setStatus('status', store.get('sp_refresh') ? 'The shop is closed. Add a Last.fm key below to open it.' : 'The shop is closed. Connect Spotify below to open it.');
+    setStatus('status', 'The shop is closed. Connect Spotify below to open it.');
     stopWalking();
     return;
   }
@@ -947,11 +1006,9 @@ function goOutside() {
 function syncChrome() {
   const inside = game.scene === 'shop';
   const connected = !!store.get('sp_refresh');
-  const hasKey = !!store.get('lastfm_key');
   $('bagbtn').hidden = !inside;
   $('nowalk').hidden = !inside;
   $('step-spotify').hidden = inside || connected;
-  $('step-lastfm').hidden = inside || !connected || hasKey;
   $('hint').textContent = inside
     ? 'Walk with the arrow keys or A and D. Stop at a crate and press E, or click it. Genre crates are past the crates for your artists. The counter holds your bag, and the door on the left leads outside.'
     : 'Walk with the arrow keys or A and D, or click where you want to go. At the door, press E or the up arrow to go in.';
@@ -1537,24 +1594,6 @@ canvas.addEventListener('click', e => {
 
 /* ---------- Setup and start ---------- */
 
-async function saveKey() {
-  const key = $('lfkey').value.trim();
-  if (!/^[0-9a-f]{32}$/i.test(key)) {
-    setStatus('status', 'A Last.fm API key is 32 letters and numbers. Check that you copied the API key and not the shared secret.', 'error');
-    return;
-  }
-  store.set('lastfm_key', key);
-  setStatus('status', 'Checking the key', 'pulse');
-  try {
-    await lastfm({ method: 'artist.getsimilar', artist: 'Radiohead', limit: 1 });
-    setStatus('status', 'The shop is open. Walk to the door and go in.');
-    syncChrome();
-  } catch (e) {
-    store.del('lastfm_key');
-    setStatus('status', e.code ? 'Last.fm did not accept that key. Copy it again and paste it here.' : e.message, 'error');
-  }
-}
-
 async function showWho() {
   try {
     const me = await spotify('/me');
@@ -1588,11 +1627,8 @@ async function start() {
 }
 
 $('login').addEventListener('click', login);
-$('savekey').addEventListener('click', saveKey);
-$('lfkey').addEventListener('keydown', e => { if (e.key === 'Enter') saveKey(); });
 $('redeliver').addEventListener('click', deliver);
 $('logout').addEventListener('click', () => { signOut(); setStatus('status', ''); goOutside(); });
-$('changekey').addEventListener('click', () => { store.del('lastfm_key'); setStatus('status', ''); goOutside(); });
 $('forget').addEventListener('click', () => { store.del('seen_artists'); setStatus('status', 'Artists you have seen here before can turn up again in the next delivery.'); });
 $('bagbtn').addEventListener('click', openBag);
 $('bag-close').addEventListener('click', () => $('bag').close());
@@ -1611,8 +1647,7 @@ start();
 """
 
 
-def fetch_lastfm(query):
-    url = "https://ws.audioscrobbler.com/2.0/?" + query
+def fetch_url(url):
     req = urllib.request.Request(url, headers={"User-Agent": "lilas-new-hits/1.0"})
     try:
         return urllib.request.urlopen(req, timeout=20)
@@ -1637,17 +1672,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         if path in ("/", "/callback", "/index.html"):
             self.reply(200, "text/html; charset=utf-8", PAGE.encode("utf-8"))
-        elif path == "/lastfm":
+        elif path == "/deezer":
+            # Relays read-only requests to Deezer's public API for the page.
+            from urllib.parse import parse_qs
+            target = parse_qs(query).get("path", [""])[0]
+            if not target.startswith("/") or target.startswith("//") or ".." in target:
+                self.reply(400, "application/json", b'{"error":{"code":-1,"message":"Bad request"}}')
+                return
             try:
-                with fetch_lastfm(query) as res:
+                with fetch_url("https://api.deezer.com" + target) as res:
                     self.reply(200, "application/json", res.read())
             except urllib.error.HTTPError as err:
-                self.reply(200, "application/json", err.read() or b'{"error":-1,"message":"Last.fm error"}')
+                self.reply(200, "application/json", err.read() or b'{"error":{"code":-1,"message":"Deezer error"}}')
             except Exception as err:
-                msg = json.dumps({"error": -1, "message": "Could not reach Last.fm: %s" % err})
+                msg = json.dumps({"error": {"code": -1, "message": "could not be reached (%s)" % err}})
                 self.reply(200, "application/json", msg.encode("utf-8"))
         else:
             self.reply(404, "text/plain; charset=utf-8", b"Not found")
+
+    def do_POST(self):
+        if self.path != "/log":
+            self.reply(404, "text/plain; charset=utf-8", b"Not found")
+            return
+        try:
+            size = min(int(self.headers.get("Content-Length") or 0), 20000)
+            lines = json.loads(self.rfile.read(size) or b"{}").get("lines", [])
+            for line in lines[:20]:
+                print(str(line)[:300], flush=True)
+        except Exception:
+            pass
+        self.reply(204, "text/plain", b"")
 
     def log_message(self, *args):
         pass
